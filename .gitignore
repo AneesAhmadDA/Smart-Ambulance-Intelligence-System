@@ -1,0 +1,52 @@
+# =========================
+# Python
+# =========================
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# =========================
+# Environment and Secrets
+# =========================
+
+.env
+.env.*
+airflow.env
+!.env.example
+*.pem
+*.key
+
+# =========================
+# Airflow Runtime
+# =========================
+
+airflow/logs/
+
+# =========================
+# Spark Runtime
+# =========================
+
+spark-warehouse/
+**/checkpoints/
+
+# =========================
+# Generated Data
+# =========================
+
+*.log
+
+# =========================
+# Local Backups
+# =========================
+
+compose.phase4.backup.yml
+
+# =========================
+# Operating System
+# =========================
+
+.DS_Store
+Thumbs.db

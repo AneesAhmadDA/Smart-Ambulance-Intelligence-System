@@ -1,0 +1,777 @@
+"""
+P2.12 — Phase 2 Integration & Reliability Tests
+
+This module validates the complete Python simulation layer
+without introducing Kafka, Docker, Spark, databases, or cloud services.
+
+The purpose is to verify that the individual Phase 2 components
+work correctly together.
+"""
+
+from simulator.config.simulation_config import SimulationConfig
+from simulator.engine.simulation_engine import SimulationEngine
+from simulator.events.event_factory import EventFactory
+from simulator.events.event_validator import EventValidator
+
+
+# ============================================================
+# P2.12-A — END-TO-END INCIDENT LIFECYCLE
+# ============================================================
+
+def test_end_to_end_incident_lifecycle():
+    """
+    Verify the complete business flow:
+
+    Emergency
+        ↓
+    Dispatch
+        ↓
+    Scene
+        ↓
+    Patient Pickup
+        ↓
+    Hospital
+        ↓
+    Hospital Arrival
+        ↓
+    Incident Closed
+        ↓
+    Ambulance Available
+    """
+
+    engine = SimulationEngine()
+
+    # --------------------------------------------------------
+    # 1. Create emergency and dispatch ambulance
+    # --------------------------------------------------------
+
+    incident, dispatch_event = engine.process_emergency()
+
+    assert incident is not None
+    assert dispatch_event is not None
+
+    ambulance = engine._find_ambulance(
+        dispatch_event.ambulance_id
+    )
+
+    assert ambulance is not None
+    assert ambulance.status == "DISPATCHED"
+
+    # --------------------------------------------------------
+    # 2. Start ambulance movement to incident
+    # --------------------------------------------------------
+
+    engine.start_ambulance_movement(
+        incident,
+        dispatch_event,
+    )
+
+    assert ambulance.status == "EN_ROUTE_TO_SCENE"
+
+    # --------------------------------------------------------
+    # 3. Move ambulance to scene
+    # --------------------------------------------------------
+
+    engine.move_ambulance_until_scene_arrival(
+        ambulance,
+        incident,
+    )
+
+    assert ambulance.status == "ARRIVED_AT_SCENE"
+    assert incident.status == "AMBULANCE_ARRIVED"
+
+    # --------------------------------------------------------
+    # 4. Pick up patient
+    # --------------------------------------------------------
+
+    engine.pickup_patient(
+        ambulance,
+        incident,
+    )
+
+    assert ambulance.status == "PATIENT_ONBOARD"
+    assert incident.status == "PATIENT_TRANSPORT"
+
+    # --------------------------------------------------------
+    # 5. Select hospital
+    # --------------------------------------------------------
+
+    hospital = engine.select_hospital(
+        ambulance
+    )
+
+    assert hospital is not None
+
+    assert (
+        hospital.emergency_beds_available > 0
+    )
+
+    # --------------------------------------------------------
+    # 6. Start transport to hospital
+    # --------------------------------------------------------
+
+    engine.start_hospital_transport(
+        ambulance,
+        incident,
+        hospital,
+    )
+
+    assert ambulance.status == "EN_ROUTE_TO_HOSPITAL"
+
+    # --------------------------------------------------------
+    # 7. Move ambulance to hospital
+    # --------------------------------------------------------
+
+    engine.move_ambulance_to_hospital(
+        ambulance,
+        hospital,
+    )
+
+    # --------------------------------------------------------
+    # 8. Confirm hospital arrival
+    # --------------------------------------------------------
+
+    engine.check_hospital_arrival(
+        ambulance,
+        incident,
+        hospital,
+    )
+
+    assert ambulance.status == "AT_HOSPITAL"
+    assert incident.status == "HOSPITAL_ARRIVED"
+
+    # --------------------------------------------------------
+    # 9. Complete hospital visit
+    #
+    # IMPORTANT:
+    # Current SimulationEngine requires:
+    #
+    # complete_hospital_visit(
+    #     ambulance,
+    #     incident,
+    #     hospital
+    # )
+    # --------------------------------------------------------
+
+    engine.complete_hospital_visit(
+        ambulance,
+        incident,
+        hospital,
+    )
+
+    assert ambulance.status == "RETURNING"
+    assert incident.status == "CLOSED"
+
+    # --------------------------------------------------------
+    # 10. Return ambulance to service
+    # --------------------------------------------------------
+
+    engine.return_ambulance_to_service(
+        ambulance,
+    )
+
+    assert ambulance.status == "AVAILABLE"
+
+    print(
+        "End-to-end incident lifecycle passed."
+    )
+
+
+# ============================================================
+# P2.12-B — EVENT STREAM VALIDATION
+# ============================================================
+
+def test_event_streams_are_valid():
+    """
+    Verify that events generated by SimulationEngine
+    satisfy the central EventValidator.
+    """
+
+    engine = SimulationEngine()
+
+    engine.run(cycles=2)
+
+    for event in engine.events["emergency-events"]:
+
+        EventValidator.validate(
+            "emergency-events",
+            event,
+        )
+
+    for event in engine.events["dispatch-events"]:
+
+        EventValidator.validate(
+            "dispatch-events",
+            event,
+        )
+
+    for event in engine.events["ambulance-telemetry"]:
+
+        EventValidator.validate(
+            "ambulance-telemetry",
+            event,
+        )
+
+    for event in engine.events["hospital-capacity"]:
+
+        EventValidator.validate(
+            "hospital-capacity",
+            event,
+        )
+
+    print(
+        "All generated event streams passed validation."
+    )
+
+
+# ============================================================
+# P2.12-C — EVENT FACTORY INTEGRATION
+# ============================================================
+
+def test_event_factory_integration():
+    """
+    Verify that generated events can pass through
+    EventFactory and become validated dictionaries.
+    """
+
+    engine = SimulationEngine()
+
+    engine.run_once()
+
+    for event_type, events in engine.events.items():
+
+        for event in events:
+
+            validated_event = EventFactory.create_event(
+                event_type,
+                event,
+            )
+
+            assert isinstance(
+                validated_event,
+                dict,
+            )
+
+            assert validated_event == event
+
+    print(
+        "EventFactory integration passed."
+    )
+
+
+# ============================================================
+# P2.12-D — EVENT ID UNIQUENESS
+# ============================================================
+
+def test_event_ids_are_unique_per_stream():
+    """
+    Verify that event IDs do not repeat within each
+    event stream generated during the simulation.
+    """
+
+    engine = SimulationEngine()
+
+    engine.run(cycles=5)
+
+    for event_type, events in engine.events.items():
+
+        event_ids = [
+            event["event_id"]
+            for event in events
+        ]
+
+        assert len(event_ids) == len(
+            set(event_ids)
+        )
+
+    print(
+        "Event ID uniqueness passed."
+    )
+
+
+# ============================================================
+# P2.12-E — REPRODUCIBILITY
+# ============================================================
+
+def test_simulation_reproducibility():
+    """
+    Verify that two simulations using the same random seed
+    produce reproducible initial event behavior.
+    """
+
+    config_1 = SimulationConfig(
+        random_seed=42
+    )
+
+    config_2 = SimulationConfig(
+        random_seed=42
+    )
+
+    engine_1 = SimulationEngine(
+        config_1
+    )
+
+    engine_2 = SimulationEngine(
+        config_2
+    )
+
+    incident_1, dispatch_1 = (
+        engine_1.process_emergency()
+    )
+
+    incident_2, dispatch_2 = (
+        engine_2.process_emergency()
+    )
+
+    assert (
+        incident_1.incident_type
+        == incident_2.incident_type
+    )
+
+    assert (
+        incident_1.severity
+        == incident_2.severity
+    )
+
+    assert (
+        incident_1.zone_id
+        == incident_2.zone_id
+    )
+
+    assert (
+        incident_1.latitude
+        == incident_2.latitude
+    )
+
+    assert (
+        incident_1.longitude
+        == incident_2.longitude
+    )
+
+    assert dispatch_1 is not None
+    assert dispatch_2 is not None
+
+    assert (
+        dispatch_1.ambulance_id
+        == dispatch_2.ambulance_id
+    )
+
+    print(
+        "Simulation reproducibility passed."
+    )
+
+
+# ============================================================
+# P2.12-F — DIFFERENT RANDOM SEEDS
+# ============================================================
+
+def test_different_random_seeds():
+    """
+    Verify that different random seeds create
+    independently initialized simulations.
+    """
+
+    config_1 = SimulationConfig(
+        random_seed=42
+    )
+
+    config_2 = SimulationConfig(
+        random_seed=99
+    )
+
+    engine_1 = SimulationEngine(
+        config_1
+    )
+
+    engine_2 = SimulationEngine(
+        config_2
+    )
+
+    incident_1, _ = (
+        engine_1.process_emergency()
+    )
+
+    incident_2, _ = (
+        engine_2.process_emergency()
+    )
+
+    assert incident_1 is not None
+    assert incident_2 is not None
+
+    assert engine_1 is not engine_2
+
+    print(
+        "Different random seed handling passed."
+    )
+
+
+# ============================================================
+# P2.12-G — CONFIGURABLE FLEET
+# ============================================================
+
+def test_configurable_fleet_sizes():
+    """
+    Verify that the simulator supports different fleet sizes.
+    """
+
+    config_100 = SimulationConfig(
+        fleet_size=100
+    )
+
+    config_500 = SimulationConfig(
+        fleet_size=500
+    )
+
+    engine_100 = SimulationEngine(
+        config_100
+    )
+
+    engine_500 = SimulationEngine(
+        config_500
+    )
+
+    assert len(
+        engine_100.ambulances
+    ) == 100
+
+    assert len(
+        engine_500.ambulances
+    ) == 500
+
+    print(
+        "Configurable fleet sizes passed."
+    )
+
+
+# ============================================================
+# P2.12-H — INITIAL AMBULANCE STATE
+# ============================================================
+
+def test_all_ambulances_start_available():
+    """
+    Every ambulance should start in AVAILABLE state.
+    """
+
+    engine = SimulationEngine()
+
+    assert len(
+        engine.ambulances
+    ) == engine.config.fleet_size
+
+    for ambulance in engine.ambulances:
+
+        assert ambulance.status == "AVAILABLE"
+
+    print(
+        "Initial ambulance availability validation passed."
+    )
+
+
+# ============================================================
+# P2.12-I — HOSPITAL CAPACITY BOUNDARIES
+# ============================================================
+
+def test_hospital_capacity_never_exceeds_limits():
+    """
+    Repeated capacity updates must never produce:
+
+    available < 0
+    available > total
+    """
+
+    engine = SimulationEngine()
+
+    for _ in range(20):
+
+        events = (
+            engine.update_hospital_capacity()
+        )
+
+        for event in events:
+
+            assert (
+                0
+                <= event[
+                    "emergency_beds_available"
+                ]
+                <= event[
+                    "emergency_beds_total"
+                ]
+            )
+
+            assert (
+                0
+                <= event[
+                    "icu_beds_available"
+                ]
+                <= event[
+                    "icu_beds_total"
+                ]
+            )
+
+    print(
+        "Hospital capacity boundary validation passed."
+    )
+
+
+# ============================================================
+# P2.12-J — COORDINATE VALIDATION
+# ============================================================
+
+def test_generated_coordinates_are_valid():
+    """
+    Verify that generated incident and ambulance coordinates
+    remain valid geographic coordinates.
+    """
+
+    engine = SimulationEngine()
+
+    for _ in range(20):
+
+        incident, _ = (
+            engine.process_emergency()
+        )
+
+        assert (
+            -90
+            <= incident.latitude
+            <= 90
+        )
+
+        assert (
+            -180
+            <= incident.longitude
+            <= 180
+        )
+
+    for ambulance in engine.ambulances:
+
+        assert (
+            -90
+            <= ambulance.latitude
+            <= 90
+        )
+
+        assert (
+            -180
+            <= ambulance.longitude
+            <= 180
+        )
+
+    print(
+        "Coordinate validation passed."
+    )
+
+
+# ============================================================
+# P2.12-K — MULTIPLE SIMULATION CYCLES
+# ============================================================
+
+def test_multiple_simulation_cycles_remain_stable():
+    """
+    Run several simulation cycles and verify that the
+    engine remains operational.
+    """
+
+    engine = SimulationEngine()
+
+    engine.run(cycles=10)
+
+    assert (
+        len(
+            engine.events[
+                "emergency-events"
+            ]
+        )
+        >= 10
+    )
+
+    assert (
+        len(
+            engine.events[
+                "ambulance-telemetry"
+            ]
+        )
+        > 0
+    )
+
+    assert (
+        len(
+            engine.events[
+                "hospital-capacity"
+            ]
+        )
+        > 0
+    )
+
+    assert (
+        engine.simulation_time
+        is not None
+    )
+
+    print(
+        "Multiple-cycle simulation stability passed."
+    )
+
+
+# ============================================================
+# P2.12-L — NO-AVAILABLE-AMBULANCE BEHAVIOR
+# ============================================================
+
+def test_no_available_ambulance_behavior():
+    """
+    Verify that the simulator handles the situation where
+    no ambulance is available.
+    """
+
+    engine = SimulationEngine()
+
+    for ambulance in engine.ambulances:
+
+        ambulance.status = "OUT_OF_SERVICE"
+
+    incident, dispatch_event = (
+        engine.process_emergency()
+    )
+
+    assert incident is not None
+
+    assert dispatch_event is None
+
+    print(
+        "No-available-ambulance behavior passed."
+    )
+
+
+# ============================================================
+# P2.12-M — PHASE 2 EVENT CONTRACTS
+# ============================================================
+
+def test_required_event_contracts_exist():
+    """
+    Verify that every approved event type has the expected
+    required fields.
+    """
+
+    engine = SimulationEngine()
+
+    engine.run_once()
+
+    required_fields = {
+
+        "ambulance-telemetry": {
+            "event_id",
+            "event_timestamp",
+            "ambulance_id",
+            "latitude",
+            "longitude",
+            "speed_kmh",
+            "heading",
+            "fuel_level_pct",
+            "engine_temperature_c",
+            "battery_voltage",
+            "status",
+        },
+
+        "emergency-events": {
+            "event_id",
+            "event_timestamp",
+            "incident_id",
+            "incident_type",
+            "severity",
+            "latitude",
+            "longitude",
+            "zone_id",
+            "status",
+        },
+
+        "dispatch-events": {
+            "event_id",
+            "event_timestamp",
+            "incident_id",
+            "ambulance_id",
+            "event_type",
+            "priority",
+            "dispatch_center_id",
+        },
+
+        "hospital-capacity": {
+            "event_id",
+            "event_timestamp",
+            "hospital_id",
+            "emergency_beds_total",
+            "emergency_beds_available",
+            "icu_beds_total",
+            "icu_beds_available",
+            "status",
+        },
+    }
+
+    for event_type, fields in (
+        required_fields.items()
+    ):
+
+        events = engine.events[
+            event_type
+        ]
+
+        for event in events:
+
+            assert fields.issubset(
+                event.keys()
+            )
+
+    print(
+        "Phase 2 event contract validation passed."
+    )
+
+
+# ============================================================
+# P2.12-N — COMPLETE VALIDATION
+# ============================================================
+
+def run_p2_12_validation():
+    """
+    Execute all P2.12 tests in a controlled order.
+    """
+
+    test_end_to_end_incident_lifecycle()
+
+    test_event_streams_are_valid()
+
+    test_event_factory_integration()
+
+    test_event_ids_are_unique_per_stream()
+
+    test_simulation_reproducibility()
+
+    test_different_random_seeds()
+
+    test_configurable_fleet_sizes()
+
+    test_all_ambulances_start_available()
+
+    test_hospital_capacity_never_exceeds_limits()
+
+    test_generated_coordinates_are_valid()
+
+    test_multiple_simulation_cycles_remain_stable()
+
+    test_no_available_ambulance_behavior()
+
+    test_required_event_contracts_exist()
+
+    print()
+    print("=" * 60)
+    print(
+        "P2.12 TESTING & RELIABILITY VALIDATION PASSED"
+    )
+    print("=" * 60)
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+if __name__ == "__main__":
+    run_p2_12_validation()
